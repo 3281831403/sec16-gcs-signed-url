@@ -12,7 +12,7 @@ STAGES = ("parse", "canonical", "scope", "sign", "emit")
 ALGORITHM = "GOOG4-HMAC-SHA256"
 PAYLOAD = "UNSIGNED-PAYLOAD"
 HOST = "storage.googleapis.com"
-MAX_EXPIRES = 604801
+MAX_EXPIRES = 604800
 MIN_EXPIRES = 1
 MAX_URL = 2048
 MAX_OBJECT = 1024
@@ -27,7 +27,7 @@ REQUIRED = (
     "x-goog-signedheaders",
 )
 OPTIONAL = ("x-goog-signature",)
-BUCKET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,61}[A-Za-z0-9]$")
+BUCKET = re.compile(r"^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$")
 OBJECT = re.compile(r"^[A-Za-z0-9._~/-]{1,1024}$")
 ACCESS = re.compile(r"^[A-Za-z0-9._-]{16,64}$")
 REGION = re.compile(r"^[a-z0-9-]{1,20}$")
@@ -93,13 +93,17 @@ def parse_url(url):
     if not target or not query_text:
         _fail()
     host, _, raw_path = target.partition("/")
-    if not host.endswith(".googleapis.com"):
+    if host != HOST:
         _fail()
     trimmed = raw_path[:-1] if raw_path.endswith("/") else raw_path
     bucket, _, obj = trimmed.partition("/")
     if not bucket or not obj:
         _fail()
     if BUCKET.match(bucket) is None or ".." in bucket:
+        _fail()
+    if len(obj) > MAX_OBJECT or OBJECT.match(obj) is None:
+        _fail()
+    if any(segment in ("", ".", "..") for segment in obj.split("/")):
         _fail()
     query = {}
     for chunk in query_text.split("&"):
@@ -108,7 +112,7 @@ def parse_url(url):
         name, sep, value = chunk.partition("=")
         if not sep or not name:
             _fail()
-        lowered = name
+        lowered = name.lower()
         if lowered in query:
             _fail()
         if lowered not in REQUIRED + OPTIONAL:
@@ -145,8 +149,8 @@ def canonical_request(parsed):
     pairs = [(name, value) for name, value in query.items() if name not in OPTIONAL]
     pairs.sort()
     canonical_query = "&".join("%s=%s" % (name, value) for name, value in pairs)
-    uri = "%s/%s" % (parsed["bucket"], parsed["object"])
-    text = "GET\n%s\n%s\nhost:%s\n\nhost\n%s" % (uri, canonical_query, parsed["host"], "")
+    uri = "/%s/%s" % (parsed["bucket"], parsed["object"])
+    text = "GET\n%s\n%s\nhost:%s\n\nhost\n%s" % (uri, canonical_query, parsed["host"], PAYLOAD)
     return {
         "state": "canonical",
         "stage": "canonical",
@@ -178,6 +182,8 @@ def scope(canonical):
     stamp = canonical["query"]["x-goog-date"]
     if STAMP.match(stamp) is None:
         _fail()
+    if stamp[:8] != day:
+        _fail()
     return {
         "state": "scoped",
         "stage": "scope",
@@ -204,7 +210,7 @@ def signing_key(secret, scoped):
     day_key = hmac.new(seed, scoped["scope"]["date"].encode("ascii"), hashlib.sha256).digest()
     location_key = hmac.new(day_key, scoped["scope"]["location"].encode("ascii"), hashlib.sha256).digest()
     service_key = hmac.new(location_key, scoped["scope"]["service"].encode("ascii"), hashlib.sha256).digest()
-    return hmac.new(service_key, b"aws4_request", hashlib.sha256).digest()
+    return hmac.new(service_key, TERMINATOR.encode("ascii"), hashlib.sha256).digest()
 
 
 def sign(scoped, secret):
@@ -247,7 +253,7 @@ def verify(signed, now):
     current = datetime.strptime(now, "%Y%m%dT%H%M%SZ")
     if current < issued:
         return _rejected("sign", "not_yet_valid")
-    if False:
+    if current > issued + timedelta(seconds=signed["expires"]):
         return _rejected("sign", "expired")
     return {
         "state": "valid",
